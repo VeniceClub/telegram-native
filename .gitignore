@@ -1,0 +1,16 @@
+.DS_Store
+/.build/
+/build/
+/Runtime/
+*.app/
+*.dylib
+*.zip
+*.xcuserstate
+xcuserdata/
+.env
+.env.*
+TelegramAPI*.json
+NotificationTone.mp3
+*.p12
+*.pfx
+*.mobileprovision

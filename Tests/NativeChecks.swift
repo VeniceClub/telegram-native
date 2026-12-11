@@ -81,6 +81,22 @@ struct NativeChecks {
               !allowed("https://teams.microsoft.com/v2/#/l/meetup-join/test") &&
               !allowed("https://teams.microsoft.com/v2/?meetingId=test"), "Meeting links must not reload")
         print("PASS idle refresh interval and login, meeting and workspace URL rules")
+
+        var recovery = WorkWebRecovery()
+        let stoppedAt = ContinuousClock.now
+        recovery.processDidStop(at: stoppedAt)
+        for wait: Duration in [.seconds(1), .seconds(5), .seconds(15)] {
+            check(recovery.nextDelay == wait, "Recovery backs off after each retry")
+            recovery.didRetry()
+            recovery.pageDidLoad(at: stoppedAt)
+            recovery.processDidStop(at: stoppedAt + .seconds(2))
+        }
+        check(recovery.nextDelay == nil, "Three quick failures stop automatic retries")
+        recovery.pageDidLoad(at: stoppedAt + .seconds(4))
+        recovery.pageDidLoad(at: stoppedAt + .seconds(34))
+        recovery.processDidStop(at: stoppedAt + .seconds(64))
+        check(recovery.nextDelay == .seconds(1), "A healthy minute restores the retry budget")
+        print("PASS web process recovery backoff, limit and reset")
     }
 
     @MainActor

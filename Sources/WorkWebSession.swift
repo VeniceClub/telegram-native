@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 import SwiftUI
 import WebKit
 
@@ -71,6 +72,8 @@ final class WorkWebSessions: ObservableObject {
 
 @MainActor
 final class WorkWebSession: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+    private static let logger = Logger(subsystem: "com.telegramdeck.native", category: "WorkWeb")
+
     let service: WorkWebService
     let webView: WKWebView
     @Published private(set) var popup: WKWebView?
@@ -87,6 +90,11 @@ final class WorkWebSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     private var downloads: [ObjectIdentifier: WKDownload] = [:]
     private var unreadProbe: Task<Void, Never>?
     private var idleRefresh: Task<Void, Never>?
+    private var recoveryTask: Task<Void, Never>?
+    private var recovery = WorkWebRecovery()
+    private var recoveryNavigation: WKNavigation?
+    private var lastIdleRefresh: ContinuousClock.Instant?
+    private var mainProcessStopped = false
     private var mayReloadMainRequest = true
     private var unreadGeneration = 0
     private var navigationUnread: WorkWebUnread?
@@ -133,6 +141,7 @@ final class WorkWebSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     deinit {
         unreadProbe?.cancel()
         idleRefresh?.cancel()
+        recoveryTask?.cancel()
     }
 
     // Advertise the installed Safari version for web apps that look for its Version token.
@@ -170,6 +179,7 @@ final class WorkWebSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     }
 
     private func refreshUnread() {
+        guard !mainProcessStopped else { return }
         guard let url = webView.url, service.isServicePage(url), !webView.isLoading else {
             publishUnread(nil)
             return
@@ -186,7 +196,7 @@ final class WorkWebSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     }
 
     private func probeNavigationUnread() async {
-        guard let url = webView.url, service.isServicePage(url), !webView.isLoading else { return }
+        guard !mainProcessStopped, let url = webView.url, service.isServicePage(url), !webView.isLoading else { return }
         let generation = unreadGeneration
         let result = try? await webView.callAsyncJavaScript(WorkWebUnread.navigationLabels,
                                                            arguments: [:], in: nil, contentWorld: .defaultClient)
@@ -213,16 +223,21 @@ final class WorkWebSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         guard !Task.isCancelled, idle as? Bool == true, url == webView.url,
               generation == unreadGeneration, canCheckIdlePage
         else { return false }
-        return webView.reload() != nil
+        guard webView.reload() != nil else { return false }
+        lastIdleRefresh = .now
+        Self.logger.notice("idle_refresh service=\(self.service.rawValue, privacy: .public)")
+        return true
     }
 
     private var canCheckIdlePage: Bool {
-        popup == nil && downloads.isEmpty && mayReloadMainRequest && !webView.isLoading
+        !mainProcessStopped && popup == nil && downloads.isEmpty && mayReloadMainRequest && !webView.isLoading
             && webView.cameraCaptureState == .none && webView.microphoneCaptureState == .none
     }
 
     func goHome() {
         closePopup()
+        cancelProcessRecovery()
+        recovery = WorkWebRecovery()
         error = nil
         webView.load(URLRequest(url: service.home))
     }
@@ -230,8 +245,18 @@ final class WorkWebSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     func reload() {
         let view = visibleWebView
         error = nil
-        if view.url == nil && view === webView { goHome() }
-        else { view.reload() }
+        if view === webView {
+            recovery = WorkWebRecovery()
+            if mainProcessStopped {
+                restartMainPage()
+                return
+            }
+            if view.url == nil {
+                goHome()
+                return
+            }
+        }
+        view.reload()
     }
 
     func goBack() { visibleWebView.goBack() }
@@ -252,6 +277,7 @@ final class WorkWebSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         popup = nil
         error = nil
         refreshStatus()
+        scheduleProcessRecovery()
     }
 
     func clearDownloadError() { downloadError = nil }
@@ -335,31 +361,105 @@ final class WorkWebSession: NSObject, ObservableObject, WKNavigationDelegate, WK
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         if webView === visibleWebView { error = nil }
-        if webView === self.webView { clearUnread() }
+        if webView === self.webView {
+            cancelProcessRecovery()
+            clearUnread()
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if webView === self.webView { refreshUnread() }
+        if webView === self.webView {
+            recovery.pageDidLoad(at: .now)
+            if let navigation, navigation === recoveryNavigation {
+                recoveryNavigation = nil
+                Self.logger.notice("recovery_finished service=\(self.service.rawValue, privacy: .public)")
+            }
+            refreshUnread()
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        report(error, for: webView)
+        report(error, for: webView, navigation: navigation)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        report(error, for: webView)
+        report(error, for: webView, navigation: navigation)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if webView === self.webView { clearUnread() }
-        if webView === visibleWebView { error = "网页进程已停止。请重新载入。" }
+        guard webView === self.webView else {
+            if webView === popup { error = "弹出的网页进程已停止。请重试。" }
+            return
+        }
+        guard !mainProcessStopped else { return }
+        mainProcessStopped = true
+        let now = ContinuousClock.now
+        recovery.processDidStop(at: now)
+        recoveryNavigation = nil
+        let elapsed = lastIdleRefresh.map { String((now - $0).components.seconds) } ?? "none"
+        Self.logger.notice("process_stopped service=\(self.service.rawValue, privacy: .public) seconds_since_idle_refresh=\(elapsed, privacy: .public)")
+        clearUnread()
+        scheduleProcessRecovery()
     }
 
-    private func report(_ failure: Error, for view: WKWebView) {
-        guard view === visibleWebView else { return }
+    private func scheduleProcessRecovery() {
+        guard mainProcessStopped, popup == nil, recoveryTask == nil else { return }
+        guard let delay = recovery.nextDelay else {
+            Self.logger.notice("recovery_exhausted service=\(self.service.rawValue, privacy: .public)")
+            error = "网页未能自动恢复。请重试，或在浏览器中打开。"
+            return
+        }
+        error = "网页进程已停止，正在自动恢复。"
+        recoveryTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay) }
+            catch { return }
+            guard let self else { return }
+            recoveryTask = nil
+            guard mainProcessStopped, popup == nil else { return }
+            recovery.didRetry()
+            restartMainPage()
+        }
+    }
+
+    private func cancelProcessRecovery() {
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        mainProcessStopped = false
+    }
+
+    private func restartMainPage() {
+        cancelProcessRecovery()
+        error = nil
+        // Start a GET so recovery cannot replay a form or resume a sign-in callback.
+        let current = webView.url ?? webView.backForwardList.currentItem?.url
+        let target = current.flatMap { url in
+            mayReloadMainRequest && service.isServicePage(url) && WorkWebIdleRefresh.canReload(url) ? url : nil
+        } ?? service.home
+        Self.logger.notice("recovery_started service=\(self.service.rawValue, privacy: .public)")
+        recoveryNavigation = webView.load(URLRequest(url: target))
+        if recoveryNavigation == nil {
+            webViewWebContentProcessDidTerminate(webView)
+        }
+    }
+
+    private func report(_ failure: Error, for view: WKWebView, navigation: WKNavigation?) {
         let nsError = failure as NSError
-        guard !(nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled),
-              !(nsError.domain == "WebKitErrorDomain" && nsError.code == 102) else { return }
+        if nsError.domain == WKError.errorDomain && nsError.code == WKError.Code.webContentProcessTerminated.rawValue {
+            webViewWebContentProcessDidTerminate(view)
+            return
+        }
+        let interrupted = (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled)
+            || (nsError.domain == "WebKitErrorDomain" && nsError.code == 102)
+        if let navigation, navigation === recoveryNavigation {
+            recoveryNavigation = nil
+            if !interrupted {
+                Self.logger.notice("recovery_failed service=\(self.service.rawValue, privacy: .public)")
+                mainProcessStopped = true
+                scheduleProcessRecovery()
+            }
+            return
+        }
+        guard !interrupted, view === visibleWebView, view !== webView || !mainProcessStopped else { return }
         error = "网页载入失败。请重试，或在浏览器中打开。"
     }
 

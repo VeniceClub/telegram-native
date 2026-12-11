@@ -20,6 +20,10 @@ Swift 与 SwiftUI 编写的 macOS 多账号 Telegram 客户端。随应用打包
 
 打开的网页在无操作满 60 秒后自动刷新。输入中的表单、未发送的草稿、登录流程、下载和有媒体活动的会议会推迟刷新。
 
+网页主进程停止时，卡片会自动重新打开网页，继续使用该服务原有的登录资料。自动重试的等待时间依次为 1 秒、5 秒、15 秒。三次都失败后，可使用「重试」手动载入。
+
+macOS「控制台」可按子系统 `com.telegramdeck.native` 和类别 `WorkWeb` 查看本地刷新、进程停止和恢复结果。日志只记录服务名称和事件时间等诊断信息。
+
 ## 输入与外观
 
 打开 Telegram 聊天时会自动加载最近 24 小时的消息。没有近期消息的会话保留最近一条作为上下文。点「加载更早的聊天记录」可继续查看。
@@ -60,7 +64,7 @@ Swift 与 SwiftUI 编写的 macOS 多账号 Telegram 客户端。随应用打包
 ```sh
 git init -b main
 git add .
-git commit -m "Import Telegram Native 1.11"
+git commit -m "Import Telegram Native 1.12"
 git remote add origin 'git@gitlab.com:YOUR_GROUP/telegram-native.git'
 git push -u origin main
 ```
